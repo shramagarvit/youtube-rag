@@ -1,6 +1,6 @@
 # YouTube Timestamp-Based RAG Application
 
-A Retrieval-Augmented Generation (RAG) application built with Python, Streamlit, Sentence Transformers, Qdrant (HNSW + Cosine Similarity), `youtube-transcript-api`, and the OpenAI API.
+A Retrieval-Augmented Generation (RAG) application built with Python, Streamlit, Sentence Transformers, Qdrant (HNSW + Cosine Similarity), `youtube-transcript-api`, and the Google Gemini API.
 
 Submit a YouTube URL, ask natural-language questions about the video, receive grounded answers with timestamp citations, and click straight into the exact second in the video where each topic is discussed.
 
@@ -15,7 +15,7 @@ youtube-rag/
 ├── embeddings.py       # Sentence Transformers normalized embedding generator
 ├── vector_store.py     # Qdrant client (Cosine distance, HNSW index, payload metadata)
 ├── retrieval.py        # Top-K semantic retrieval pipeline
-├── llm.py              # OpenAI grounded answer generation with timestamp citations
+├── llm.py              # Gemini grounded answer generation with timestamp citations
 ├── config.py           # Environment variable configuration
 ├── requirements.txt    # Python dependencies
 ├── .env.example        # Environment variable template
@@ -37,13 +37,13 @@ youtube-rag/
    - Builds clickable YouTube links formatted as `https://www.youtube.com/watch?v=VIDEO_ID&t=SECONDSs`.
 
 3. **Answer Generation (`llm.py`)**
-   - Passes only the retrieved transcript excerpts and the question to the OpenAI API.
+   - Passes only the retrieved transcript excerpts and the question to the Gemini API.
    - Instructs the model to cite timestamps inline and explicitly state when the answer is not present in the video.
 
 ## Prerequisites
 
 - Python 3.10+ (tested on Python 3.14; Python 3.11–3.13 recommended for prebuilt PyTorch wheels)
-- An OpenAI API key for LLM answer generation (semantic search & timestamp links still work without it)
+- A Gemini API key for LLM answer generation (semantic search & timestamp links still work without it)
 - Optional: Docker or Qdrant Cloud if you want to run Qdrant in server mode. By default, the app uses Qdrant's persistent local disk storage (`./qdrant_data`), so no external server is required to get started.
 
 ## Installation
@@ -75,9 +75,9 @@ youtube-rag/
    cp .env.example .env
    ```
 
-5. Add your OpenAI API key to `.env`:
+5. Add your Gemini API key to `.env`:
    ```env
-   OPENAI_API_KEY=sk-...
+   GEMINI_API_KEY=AIza...
    ```
 
 ### Optional: Run Qdrant Server with Docker
@@ -118,6 +118,6 @@ The application gracefully handles and reports:
 - YouTube rate-limit or blocked requests
 - Empty user questions
 - Qdrant connection failures and vector dimension mismatches
-- Missing or invalid OpenAI API keys
-- OpenAI API rate limits or network errors
+- Missing or invalid Gemini API keys
+- Gemini API rate limits or network errors
 - Empty retrieval results

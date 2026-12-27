@@ -57,10 +57,9 @@ def _resolve_qdrant_path(raw_path: str) -> str:
 class Settings:
     """Typed runtime settings for the YouTube Timestamp-Based RAG app."""
 
-    # OpenAI LLM configuration
-    openai_api_key: str = ""
-    openai_model: str = "gpt-4o-mini"
-    openai_base_url: str = ""
+    # Gemini LLM configuration
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
 
     # Sentence Transformers embedding model configuration
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -94,9 +93,8 @@ class Settings:
 def get_settings() -> Settings:
     """Build a Settings instance from the current environment variables."""
     return Settings(
-        openai_api_key=_get_str("OPENAI_API_KEY"),
-        openai_model=_get_str("OPENAI_MODEL", "gpt-4o-mini"),
-        openai_base_url=_get_str("OPENAI_BASE_URL"),
+        gemini_api_key=_get_str("GEMINI_API_KEY"),
+        gemini_model=_get_str("GEMINI_MODEL", "gemini-2.5-flash"),
         embedding_model=_get_str(
             "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
         ),

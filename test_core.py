@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import os
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from google.genai import errors as genai_errors
 
 import app
 from chunking import chunk_transcript
 from config import _get_float, _get_int
+from llm import LLMError, NOT_FOUND_MESSAGE, generate_answer
 from transcript import (
     TranscriptExtractionError,
     TranscriptSegment,
@@ -163,6 +167,54 @@ class VectorStoreTest(unittest.TestCase):
             "https://www.youtube.com/watch?v=aaaaaaaaaaa&t=0s",
         )
         self.assertEqual([h.text for h in hits_b], ["delta epsilon zeta."])
+
+
+class GeminiLLMTest(unittest.TestCase):
+    def _chunk(self) -> RetrievedChunk:
+        return RetrievedChunk(
+            score=0.9,
+            video_id="dQw4w9WgXcQ",
+            video_title="Test",
+            text="sample transcript line",
+            start=10.0,
+            end=20.0,
+            chunk_index=0,
+            timestamp_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s",
+        )
+
+    def test_empty_chunks_and_missing_key(self) -> None:
+        res = generate_answer("What?", [], api_key="")
+        self.assertEqual(res.answer, NOT_FOUND_MESSAGE)
+        with self.assertRaises(LLMError):
+            generate_answer("What?", [self._chunk()], api_key="")
+
+    def test_generate_answer_calls_gemini_and_maps_errors(self) -> None:
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = SimpleNamespace(
+            text="Grounded answer [00:10]."
+        )
+        with patch("llm.genai.Client", return_value=mock_client) as client_cls:
+            res = generate_answer("What?", [self._chunk()], api_key="test-key")
+        client_cls.assert_called_once_with(api_key="test-key")
+        kwargs = mock_client.models.generate_content.call_args.kwargs
+        self.assertEqual(kwargs["model"], "gemini-2.5-flash")
+        self.assertEqual(kwargs["config"].max_output_tokens, 500)
+        self.assertEqual(res.answer, "Grounded answer [00:10].")
+
+        api_err = genai_errors.APIError(
+            400, {"error": {"message": "API_KEY_INVALID"}}
+        )
+        mock_client.models.generate_content.side_effect = api_err
+        with patch("llm.genai.Client", return_value=mock_client):
+            with self.assertRaisesRegex(LLMError, "rejected the API key"):
+                generate_answer("What?", [self._chunk()], api_key="bad-key")
+
+        mock_client.models.generate_content.side_effect = genai_errors.APIError(
+            429, {"error": {"message": "RESOURCE_EXHAUSTED"}}
+        )
+        with patch("llm.genai.Client", return_value=mock_client):
+            with self.assertRaisesRegex(LLMError, "rate limit or quota"):
+                generate_answer("What?", [self._chunk()], api_key="test-key")
 
 
 if __name__ == "__main__":

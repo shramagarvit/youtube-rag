@@ -186,11 +186,11 @@ def _render_sidebar(
     st.sidebar.header("Configuration")
 
     api_key_input = st.sidebar.text_input(
-        "OpenAI API Key",
+        "Gemini API Key",
         type="password",
-        value=settings.openai_api_key,
+        value=settings.gemini_api_key,
         help=(
-            "Loaded automatically from OPENAI_API_KEY in .env when set. "
+            "Loaded automatically from GEMINI_API_KEY in .env when set. "
             "You can also paste a key here for the current session only."
         ),
     )
@@ -272,7 +272,7 @@ def _render_sidebar(
         f"**Location:** `{target}`\n\n"
         f"**Collection:** `{settings.qdrant_collection}`\n\n"
         f"**Embeddings:** `{settings.embedding_model}`\n\n"
-        f"**LLM:** `{settings.openai_model}`"
+        f"**LLM:** `{settings.gemini_model}`"
     )
 
     return api_key_input.strip(), top_k, min_score, search_active_only, indexed_videos
@@ -451,8 +451,7 @@ def _render_question_input_section(
                         question=cleaned_question,
                         chunks=st.session_state.retrieved_chunks,
                         api_key=api_key,
-                        model=settings.openai_model,
-                        base_url=settings.openai_base_url or None,
+                        model=settings.gemini_model,
                     )
                     st.session_state.generated_answer = answer_obj
                 except LLMError as exc:

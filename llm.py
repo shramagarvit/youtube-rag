@@ -1,18 +1,12 @@
-"""OpenAI LLM answer generation grounded strictly in retrieved transcript context."""
+"""Gemini LLM answer generation grounded strictly in retrieved transcript context."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
-from openai import (
-    APIConnectionError,
-    APIError,
-    APITimeoutError,
-    AuthenticationError,
-    OpenAI,
-    RateLimitError,
-)
+from google import genai
+from google.genai import errors, types
 
 from transcript import format_timestamp
 from vector_store import RetrievedChunk
@@ -69,8 +63,7 @@ def generate_answer(
     question: str,
     chunks: Sequence[RetrievedChunk],
     api_key: Optional[str] = None,
-    model: str = "gpt-4o-mini",
-    base_url: Optional[str] = None,
+    model: str = "gemini-2.5-flash",
     temperature: float = 0.2,
     max_tokens: int = 500,
 ) -> GeneratedAnswer:
@@ -89,13 +82,9 @@ def generate_answer(
     resolved_key = (api_key or "").strip()
     if not resolved_key:
         raise LLMError(
-            "OpenAI API key is missing. Set OPENAI_API_KEY in your .env file "
+            "Gemini API key is missing. Set GEMINI_API_KEY in your .env file "
             "or enter it in the sidebar to generate answers."
         )
-
-    client_kwargs = {"api_key": resolved_key}
-    if base_url and base_url.strip():
-        client_kwargs["base_url"] = base_url.strip()
 
     user_prompt = (
         f"Transcript Context:\n{build_context_block(chunks)}\n\n"
@@ -103,37 +92,32 @@ def generate_answer(
     )
 
     try:
-        client = OpenAI(**client_kwargs)
-        response = client.chat.completions.create(
+        client = genai.Client(api_key=resolved_key)
+        response = client.models.generate_content(
             model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=temperature,
+                max_output_tokens=max_tokens,
+            ),
         )
-    except AuthenticationError as exc:
-        raise LLMError(
-            "OpenAI rejected the API key. Please check OPENAI_API_KEY and try again."
-        ) from exc
-    except RateLimitError as exc:
-        raise LLMError(
-            "OpenAI API rate limit or quota exceeded. Please wait a moment and try again."
-        ) from exc
-    except (APIConnectionError, APITimeoutError) as exc:
-        raise LLMError(
-            "Could not reach the OpenAI API due to a network or timeout error. "
-            "Please try again."
-        ) from exc
-    except APIError as exc:
-        raise LLMError(f"OpenAI API returned an error: {exc}") from exc
+    except errors.APIError as exc:
+        code = getattr(exc, "code", None)
+        message = str(exc)
+        if code in {401, 403} or (code == 400 and "API_KEY" in message.upper()):
+            raise LLMError(
+                "Gemini rejected the API key. Please check GEMINI_API_KEY and try again."
+            ) from exc
+        if code == 429:
+            raise LLMError(
+                "Gemini API rate limit or quota exceeded. Please wait a moment and try again."
+            ) from exc
+        raise LLMError(f"Gemini API returned an error: {exc}") from exc
     except Exception as exc:
-        raise LLMError(f"Unexpected error calling OpenAI API: {exc}") from exc
+        raise LLMError(f"Unexpected error calling Gemini API: {exc}") from exc
 
-    content = ""
-    if response.choices and response.choices[0].message:
-        content = (response.choices[0].message.content or "").strip()
+    content = (getattr(response, "text", None) or "").strip()
 
     return GeneratedAnswer(
         answer=content or NOT_FOUND_MESSAGE,
