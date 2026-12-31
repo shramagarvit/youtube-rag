@@ -36,7 +36,7 @@ youtube-rag/
 2. **Retrieval & Follow-up Q&A (`retrieval.py`, `llm.py`)**
    - Encodes questions with `"query: "` prefix (folding the previous question into retrieval for follow-ups) and searches Qdrant (exact search in local disk mode; HNSW with configurable `hnsw_ef` in server mode).
    - Default `MIN_SIMILARITY_SCORE=0.75` matches E5's higher cosine similarity range.
-   - Sends the retrieved excerpts and recent chat history (last 5 turns) to Gemini for concise, timestamp-cited answers.
+   - Sends the retrieved excerpts and recent chat history (last 5 turns) to Gemini (`gemini-3.5-flash-lite` by default) for concise, timestamp-cited answers.
 
 3. **Study & Revision (`llm.py`, `storage.py`)**
    - **Summary & Chapters**: Summarizes the full transcript (map-reduce in parts for long videos) with clickable chapter timestamps.
@@ -79,7 +79,7 @@ youtube-rag/
    cp .env.example .env
    ```
 
-5. Set your Gemini API key in `.env`:
+5. Set your Gemini API key in `.env` (defaults to `GEMINI_MODEL=gemini-3.5-flash-lite`):
    ```env
    GEMINI_API_KEY=AIza...
    ```

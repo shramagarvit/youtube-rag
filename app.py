@@ -7,6 +7,7 @@ import re
 from typing import Dict, List, Optional
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from config import Settings, get_settings
 from embeddings import EmbeddingError, EmbeddingModel
@@ -174,12 +175,13 @@ def _clear_search_state() -> None:
     st.session_state.quiz_result = None
     st.session_state.player_start_time = 0
     st.session_state.player_autoplay = False
+    st.session_state.scroll_to_player = False
 
 
 def _jump_to_timestamp(
     video_id: str, start_seconds: float, video_title: Optional[str] = None
 ) -> None:
-    """Point the embedded video player at start_seconds and rerun."""
+    """Point the embedded video player at start_seconds, scroll to it, and rerun."""
     if video_id and video_id != st.session_state.active_video_id:
         st.session_state.active_video_id = video_id
         st.session_state.active_video_url = build_video_url(video_id)
@@ -187,6 +189,7 @@ def _jump_to_timestamp(
             st.session_state.active_video_title = video_title
     st.session_state.player_start_time = max(0, int(start_seconds))
     st.session_state.player_autoplay = True
+    st.session_state.scroll_to_player = True
     st.rerun()
 
 
@@ -205,6 +208,7 @@ def _init_session_state() -> None:
         "quiz_result": None,
         "player_start_time": 0,
         "player_autoplay": False,
+        "scroll_to_player": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -390,6 +394,7 @@ def _render_video_input_section(
                 f"[Open on YouTube]({st.session_state.active_video_url})"
             )
 
+        st.markdown('<div id="video-player-top"></div>', unsafe_allow_html=True)
         if st.session_state.player_start_time > 0:
             st.caption(
                 f"Playing from `{format_timestamp(st.session_state.player_start_time)}`"
@@ -399,6 +404,16 @@ def _render_video_input_section(
             start_time=st.session_state.player_start_time,
             autoplay=st.session_state.player_autoplay,
         )
+        if st.session_state.scroll_to_player:
+            st.session_state.scroll_to_player = False
+            # shortcut: uses same-origin parent scrollIntoView; Streamlit has no built-in scroll API.
+            components.html(
+                "<script>"
+                "const el = window.parent.document.getElementById('video-player-top');"
+                "if (el) el.scrollIntoView({behavior: 'smooth', block: 'start'});"
+                "</script>",
+                height=0,
+            )
 
 
 def _render_question_input_section(
@@ -749,39 +764,47 @@ def _render_quiz_tab(
             submitted = st.form_submit_button("Check Answers", type="primary")
 
         if submitted:
-            correct_count = 0
-            details: List[Dict[str, object]] = []
-            for idx, (q, choice) in enumerate(zip(questions, answers)):
-                expected = int(q["answer_index"])
-                is_correct = choice == expected
-                if is_correct:
-                    correct_count += 1
-                else:
-                    revision_store.record_wrong_answer(
-                        video_id=video_id,
-                        video_title=video_title,
-                        item_key=f"quiz:{quiz_id}:{idx}",
-                        kind="quiz",
-                        question=str(q["question"]),
-                        answer=str(q["options"][expected]),
-                        explanation=str(q.get("explanation", "")),
-                        timestamp_seconds=int(q.get("timestamp_seconds", 0)),
-                    )
-                details.append(
-                    {
-                        "correct": is_correct,
-                        "expected": str(q["options"][expected]),
-                        "explanation": str(q.get("explanation", "")),
-                        "timestamp_seconds": int(q.get("timestamp_seconds", 0)),
-                    }
+            unanswered = [idx + 1 for idx, choice in enumerate(answers) if choice is None]
+            if unanswered:
+                missing = ", ".join(f"Q{n}" for n in unanswered)
+                st.warning(
+                    f"Please answer every question before checking your answers "
+                    f"(unanswered: {missing})."
                 )
-            revision_store.save_score(quiz_id, video_id, correct_count, len(questions))
-            st.session_state.quiz_result = {
-                "quiz_id": quiz_id,
-                "score": correct_count,
-                "total": len(questions),
-                "details": details,
-            }
+            else:
+                correct_count = 0
+                details: List[Dict[str, object]] = []
+                for idx, (q, choice) in enumerate(zip(questions, answers)):
+                    expected = int(q["answer_index"])
+                    is_correct = choice == expected
+                    if is_correct:
+                        correct_count += 1
+                    else:
+                        revision_store.record_wrong_answer(
+                            video_id=video_id,
+                            video_title=video_title,
+                            item_key=f"quiz:{quiz_id}:{idx}",
+                            kind="quiz",
+                            question=str(q["question"]),
+                            answer=str(q["options"][expected]),
+                            explanation=str(q.get("explanation", "")),
+                            timestamp_seconds=int(q.get("timestamp_seconds", 0)),
+                        )
+                    details.append(
+                        {
+                            "correct": is_correct,
+                            "expected": str(q["options"][expected]),
+                            "explanation": str(q.get("explanation", "")),
+                            "timestamp_seconds": int(q.get("timestamp_seconds", 0)),
+                        }
+                    )
+                revision_store.save_score(quiz_id, video_id, correct_count, len(questions))
+                st.session_state.quiz_result = {
+                    "quiz_id": quiz_id,
+                    "score": correct_count,
+                    "total": len(questions),
+                    "details": details,
+                }
 
         res = st.session_state.quiz_result
         if res and res["quiz_id"] == quiz_id:

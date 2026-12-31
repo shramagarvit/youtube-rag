@@ -104,6 +104,15 @@ def _call_gemini(
     except Exception as exc:
         raise LLMError(f"Unexpected error calling Gemini API: {exc}") from exc
 
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        reason = getattr(candidates[0], "finish_reason", None)
+        if reason == types.FinishReason.MAX_TOKENS or str(reason).endswith("MAX_TOKENS"):
+            raise LLMError(
+                "Gemini's response was cut off (output token limit reached). "
+                "Try fewer questions/flashcards or a more specific question."
+            )
+
     return (getattr(response, "text", None) or "").strip()
 
 
@@ -247,9 +256,9 @@ def generate_answer(
     question: str,
     chunks: Sequence[RetrievedChunk],
     api_key: Optional[str] = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
     temperature: float = 0.2,
-    max_tokens: int = 500,
+    max_tokens: int = 1500,
     chat_history: Optional[Sequence[tuple[str, str]]] = None,
 ) -> GeneratedAnswer:
     """Generate a concise, timestamp-grounded answer (with optional recent chat history)."""
@@ -296,7 +305,7 @@ def generate_answer(
 def generate_summary_and_chapters(
     chunks: Sequence[RetrievedChunk],
     api_key: Optional[str] = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
     max_part_chars: int = 18000,
 ) -> Dict[str, object]:
     """Summarize the full transcript and build timestamped chapters (handles long videos in parts)."""
@@ -317,7 +326,7 @@ def generate_summary_and_chapters(
             api_key=api_key,
             model=model,
             temperature=0.2,
-            max_tokens=2048,
+            max_tokens=8000,
             json_mode=True,
         )
         return parse_summary_payload(raw)
@@ -334,7 +343,7 @@ def generate_summary_and_chapters(
             api_key=api_key,
             model=model,
             temperature=0.2,
-            max_tokens=1500,
+            max_tokens=8000,
             json_mode=True,
         )
         parsed = parse_summary_payload(raw_part)
@@ -350,7 +359,7 @@ def generate_summary_and_chapters(
         api_key=api_key,
         model=model,
         temperature=0.2,
-        max_tokens=2500,
+        max_tokens=8000,
         json_mode=True,
     )
     return parse_summary_payload(merged_raw)
@@ -373,7 +382,7 @@ def _sample_transcript_for_quiz(
 def generate_quiz_and_flashcards(
     chunks: Sequence[RetrievedChunk],
     api_key: Optional[str] = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
     num_questions: int = 5,
     num_flashcards: int = 5,
 ) -> Dict[str, List[Dict[str, object]]]:
@@ -397,7 +406,7 @@ def generate_quiz_and_flashcards(
         api_key=api_key,
         model=model,
         temperature=0.3,
-        max_tokens=3000,
+        max_tokens=8000,
         json_mode=True,
     )
     return parse_quiz_payload(raw)

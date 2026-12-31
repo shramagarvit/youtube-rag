@@ -59,7 +59,7 @@ class Settings:
 
     # Gemini LLM configuration
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
 
     # Sentence Transformers embedding model configuration
     embedding_model: str = "intfloat/multilingual-e5-small"
@@ -97,7 +97,7 @@ def get_settings() -> Settings:
     """Build a Settings instance from the current environment variables."""
     return Settings(
         gemini_api_key=_get_str("GEMINI_API_KEY"),
-        gemini_model=_get_str("GEMINI_MODEL", "gemini-2.5-flash"),
+        gemini_model=_get_str("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         embedding_model=_get_str("EMBEDDING_MODEL", "intfloat/multilingual-e5-small"),
         qdrant_mode=_get_str("QDRANT_MODE", "auto"),
         qdrant_url=_get_str("QDRANT_URL"),

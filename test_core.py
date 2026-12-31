@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from google.genai import errors as genai_errors
+from google.genai import errors as genai_errors, types as genai_types
 
 import app
 from chunking import chunk_transcript
@@ -133,6 +133,7 @@ class ConfigParsingTest(unittest.TestCase):
         self.assertEqual(defaults.embedding_model, "intfloat/multilingual-e5-small")
         self.assertEqual(defaults.qdrant_collection, "youtube_transcripts_v2")
         self.assertEqual(defaults.min_similarity_score, 0.75)
+        self.assertEqual(defaults.gemini_model, "gemini-3.5-flash-lite")
         with patch.dict(
             os.environ,
             {
@@ -275,8 +276,8 @@ class GeminiLLMTest(unittest.TestCase):
             res = generate_answer("What?", [self._chunk()], api_key="test-key")
         client_cls.assert_called_once_with(api_key="test-key")
         kwargs = mock_client.models.generate_content.call_args.kwargs
-        self.assertEqual(kwargs["model"], "gemini-2.5-flash")
-        self.assertEqual(kwargs["config"].max_output_tokens, 500)
+        self.assertEqual(kwargs["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(kwargs["config"].max_output_tokens, 1500)
         self.assertEqual(res.answer, "Grounded answer [00:10].")
 
         api_err = genai_errors.APIError(
@@ -420,8 +421,27 @@ class GeminiLLMTest(unittest.TestCase):
         with patch("llm._call_gemini", return_value=fake_json) as fake_call:
             out = generate_quiz_and_flashcards([self._chunk()], api_key="test-key")
         self.assertTrue(fake_call.call_args.kwargs["json_mode"])
+        self.assertEqual(fake_call.call_args.kwargs["max_tokens"], 8000)
+        self.assertEqual(fake_call.call_args.kwargs["model"], "gemini-3.5-flash-lite")
         self.assertEqual(len(out["questions"]), 1)
         self.assertEqual(len(out["flashcards"]), 1)
+
+    def test_cutoff_response_raises_clear_error(self) -> None:
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = SimpleNamespace(
+            text="Partial...",
+            candidates=[SimpleNamespace(finish_reason=genai_types.FinishReason.MAX_TOKENS)],
+        )
+        with patch("llm.genai.Client", return_value=mock_client):
+            with self.assertRaisesRegex(LLMError, "cut off"):
+                generate_answer("What?", [self._chunk()], api_key="test-key")
+
+    def test_summary_uses_8000_max_tokens(self) -> None:
+        fake_summary = json.dumps({"summary": "Short", "chapters": []})
+        with patch("llm._call_gemini", return_value=fake_summary) as fake_call:
+            generate_summary_and_chapters([self._chunk()], api_key="test-key")
+        self.assertEqual(fake_call.call_args.kwargs["max_tokens"], 8000)
+        self.assertEqual(fake_call.call_args.kwargs["model"], "gemini-3.5-flash-lite")
 
 
 class IngestionTest(unittest.TestCase):
