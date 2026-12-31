@@ -1,23 +1,25 @@
-# YouTube Timestamp-Based RAG Application
+# YouTube Video Revision App
 
-A Retrieval-Augmented Generation (RAG) application built with Python, Streamlit, Sentence Transformers, Qdrant (HNSW + Cosine Similarity), `youtube-transcript-api`, and the Google Gemini API.
+A YouTube video revision and timestamp-based RAG app built with Python, Streamlit, Sentence Transformers (`intfloat/multilingual-e5-small`), Qdrant (Cosine Similarity), SQLite, `youtube-transcript-api`, and the Google Gemini API.
 
-Submit a YouTube URL, ask natural-language questions about the video, receive grounded answers with timestamp citations, and click straight into the exact second in the video where each topic is discussed.
+Submit a YouTube URL, watch it inside the app, ask follow-up questions with timestamp-linked answers, generate full-video summaries/chapters, study with quizzes and flashcards, save personal notes, and review missed items on a **1 / 3 / 7-day** spaced-repetition schedule.
 
 ## Architecture
 
 ```text
 youtube-rag/
-├── app.py              # Streamlit frontend (4 sections + sidebar controls)
+├── app.py              # Streamlit frontend (embedded player, Q&A, revision tabs, Advanced)
 ├── ingestion.py        # End-to-end video ingestion orchestrator
 ├── transcript.py       # URL parsing, oEmbed title lookup, transcript extraction & timestamps
 ├── chunking.py         # Overlapping sentence-aware chunking with start/end preservation
-├── embeddings.py       # Sentence Transformers normalized embedding generator
-├── vector_store.py     # Qdrant client (Cosine distance, HNSW index, payload metadata)
+├── embeddings.py       # Sentence Transformers encoder (E5 passage:/query: prefixes, L2 norm)
+├── vector_store.py     # Qdrant client (Cosine distance, HNSW in server mode, payload metadata)
 ├── retrieval.py        # Top-K semantic retrieval pipeline
-├── llm.py              # Gemini grounded answer generation with timestamp citations
+├── llm.py              # Gemini Q&A, map-reduce summary/chapters, quiz & flashcard generation
+├── storage.py          # SQLite persistence (summaries, quizzes, scores, notes, Revise again)
 ├── config.py           # Environment variable configuration
-├── requirements.txt    # Python dependencies
+├── test_core.py        # Unit tests using fake API responses and in-memory stores
+├── requirements.txt    # Pinned Python dependencies
 ├── .env.example        # Environment variable template
 └── README.md           # Documentation
 ```
@@ -28,23 +30,25 @@ youtube-rag/
    - Extracts the video ID, title (via YouTube oEmbed), and timestamped captions using `youtube-transcript-api`.
    - Cleans HTML entities and caption artifacts (`[Music]`, `[Applause]`, extra whitespace).
    - Groups segments into overlapping word-bounded chunks while preserving exact `start` and `end` timestamps.
-   - Embeds every chunk using Sentence Transformers (`all-MiniLM-L6-v2` by default) with L2 normalization.
-   - Ensures the Qdrant collection exists with Cosine distance and HNSW indexing (never deletes/recreates existing collections) and upserts each chunk point with metadata payload (`video_id`, `video_title`, `text`, `start`, `end`, `chunk_index`).
+   - Embeds chunks using `intfloat/multilingual-e5-small` (prefixed with `"passage: "` and L2-normalized).
+   - Upserts new points into `youtube_transcripts_v2` first, then removes stale points for that video so a failed write never deletes existing data.
 
-2. **Retrieval (`retrieval.py`)**
-   - Encodes the user's question with the same Sentence Transformers model.
-   - Runs Top-K cosine similarity search in Qdrant (exact search in local disk mode; HNSW with configurable `hnsw_ef` in server mode).
-   - Builds clickable YouTube links formatted as `https://www.youtube.com/watch?v=VIDEO_ID&t=SECONDSs`.
+2. **Retrieval & Follow-up Q&A (`retrieval.py`, `llm.py`)**
+   - Encodes questions with `"query: "` prefix (folding the previous question into retrieval for follow-ups) and searches Qdrant (exact search in local disk mode; HNSW with configurable `hnsw_ef` in server mode).
+   - Default `MIN_SIMILARITY_SCORE=0.75` matches E5's higher cosine similarity range.
+   - Sends the retrieved excerpts and recent chat history (last 5 turns) to Gemini for concise, timestamp-cited answers.
 
-3. **Answer Generation (`llm.py`)**
-   - Passes only the retrieved transcript excerpts and the question to the Gemini API.
-   - Instructs the model to cite timestamps inline and explicitly state when the answer is not present in the video.
+3. **Study & Revision (`llm.py`, `storage.py`)**
+   - **Summary & Chapters**: Summarizes the full transcript (map-reduce in parts for long videos) with clickable chapter timestamps.
+   - **Quiz & Flashcards**: Generates timestamp-linked MCQs and flashcards, saves attempts and scores to SQLite (`revision.db`).
+   - **Revise again**: Wrong answers and missed flashcards return after **1, 3, and 7 days** (passing 7 days marks them mastered; missing resets to 1 day).
+   - **Notes**: Saves personal notes per video in SQLite across restarts.
 
 ## Prerequisites
 
 - Python 3.10+ (tested on Python 3.14; Python 3.11–3.13 recommended for prebuilt PyTorch wheels)
-- A Gemini API key for LLM answer generation (semantic search & timestamp links still work without it)
-- Optional: Docker or Qdrant Cloud if you want to run Qdrant in server mode. By default, the app uses Qdrant's persistent local disk storage (`./qdrant_data`), so no external server is required to get started.
+- A Gemini API key for answers, summaries, quizzes, and flashcards (semantic search & timestamp playback still work without it)
+- Optional: Docker or Qdrant Cloud for server mode. By default, the app uses local disk storage (`./qdrant_data`) and SQLite (`./revision.db`).
 
 ## Installation
 
@@ -62,7 +66,7 @@ youtube-rag/
    source .venv/bin/activate
    ```
 
-3. Install dependencies:
+3. Install pinned dependencies:
    ```bash
    pip install -r requirements.txt
    ```
@@ -75,14 +79,13 @@ youtube-rag/
    cp .env.example .env
    ```
 
-5. Add your Gemini API key to `.env`:
+5. Set your Gemini API key in `.env`:
    ```env
    GEMINI_API_KEY=AIza...
    ```
+   The sidebar API key box stays blank so `.env` keys are never pre-filled or displayed in the browser; leave it empty to use `.env` on the backend, or paste a temporary key for the current session.
 
 ### Optional: Run Qdrant Server with Docker
-
-To use a standalone Qdrant server instead of local persistent storage:
 
 ```bash
 docker run -p 6333:6333 -p 6334:6334 -v qdrant_storage:/qdrant/storage qdrant/qdrant
@@ -105,10 +108,19 @@ Open the URL displayed in the terminal (typically `http://localhost:8501`).
 
 ## Usage
 
-1. Paste a YouTube video URL in **Section 1: Video Input** and click **Process Video**.
-2. Enter a question about the video in **Section 2: Question Input** and click **Search**.
-3. Review matching excerpts, similarity scores, and timestamps in **Section 3: Results**, and click **Watch at MM:SS** to jump directly to that moment on YouTube.
-4. Read the concise, grounded summary in **Section 4: Generated Answer** with clickable timestamp links.
+1. Paste a YouTube URL in **1. Video Input** and click **Process Video**. The video embeds directly below the header.
+2. Ask a question (or follow-up) in **2. Question Input**. **3. Answer** appears first, with **4. Transcript Excerpts** directly below.
+3. Click any **▶** timestamp button (in answers, excerpts, chapters, quiz feedback, flashcards, or Revise again) to jump the in-app player to that second.
+4. Use **5. Study & Revision** tabs (**Summary & Chapters**, **Quiz & Flashcards**, **Revise again**, **Notes**) for persistent revision.
+5. Open the collapsed **Advanced** sections in the sidebar (retrieval sliders and system status) or below transcript excerpts (similarity scores).
+
+## Running Tests
+
+```bash
+python -m unittest discover -p "test_core.py" -v
+```
+
+Tests cover URL parsing, transcript cleaning, chunking overlap, E5 prefixes, ingestion safety, answer generation and follow-up history, multi-part summarization, quiz/flashcard parsing, SQLite persistence, and 1/3/7-day revision scheduling using fake API responses and in-memory stores.
 
 ## Error Handling
 
@@ -119,5 +131,5 @@ The application gracefully handles and reports:
 - Empty user questions
 - Qdrant connection failures and vector dimension mismatches
 - Missing or invalid Gemini API keys
-- Gemini API rate limits or network errors
+- Gemini API rate limits, quota limits, or malformed JSON responses
 - Empty retrieval results

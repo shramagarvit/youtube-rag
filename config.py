@@ -73,6 +73,9 @@ class Settings:
     qdrant_collection: str = "youtube_transcripts_v2"
     qdrant_timeout: float = 10.0
 
+    # SQLite revision storage
+    sqlite_path: str = str((BASE_DIR / "revision.db").resolve())
+
     # HNSW index parameters
     hnsw_m: int = 16
     hnsw_ef_construct: int = 100
@@ -102,6 +105,7 @@ def get_settings() -> Settings:
         qdrant_path=_resolve_qdrant_path(_get_str("QDRANT_PATH", "qdrant_data")),
         qdrant_collection=_get_str("QDRANT_COLLECTION", "youtube_transcripts_v2"),
         qdrant_timeout=_get_float("QDRANT_TIMEOUT", 10.0),
+        sqlite_path=_resolve_qdrant_path(_get_str("SQLITE_PATH", "revision.db")),
         hnsw_m=_get_int("QDRANT_HNSW_M", 16),
         hnsw_ef_construct=_get_int("QDRANT_HNSW_EF_CONSTRUCT", 100),
         hnsw_search_ef=_get_int("QDRANT_HNSW_SEARCH_EF", 64),

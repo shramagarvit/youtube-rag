@@ -369,3 +369,51 @@ class QdrantVectorStore:
             videos.values(),
             key=lambda item: str(item["video_title"]).lower(),
         )
+
+    def get_video_chunks(self, video_id: str) -> List[RetrievedChunk]:
+        """Return all stored chunks for one video ordered by chunk_index."""
+        if not self.collection_exists():
+            return []
+
+        client = self._get_client()
+        video_filter = _video_filter(video_id)
+        chunks: List[RetrievedChunk] = []
+        offset = None
+
+        try:
+            while True:
+                records, offset = client.scroll(
+                    collection_name=self.collection_name,
+                    scroll_filter=video_filter,
+                    limit=256,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for record in records:
+                    payload = record.payload or {}
+                    vid = str(payload.get("video_id", video_id))
+                    start_ts = float(payload.get("start", 0.0))
+                    end_ts = float(payload.get("end", start_ts))
+                    chunks.append(
+                        RetrievedChunk(
+                            score=1.0,
+                            video_id=vid,
+                            video_title=str(
+                                payload.get("video_title", f"YouTube Video ({vid})")
+                            ),
+                            text=str(payload.get("text", "")),
+                            start=start_ts,
+                            end=end_ts,
+                            chunk_index=int(payload.get("chunk_index", 0)),
+                            timestamp_url=build_timestamp_url(vid, start_ts),
+                        )
+                    )
+                if offset is None:
+                    break
+        except Exception as exc:
+            raise VectorStoreConnectionError(
+                f"Failed to load chunks for video '{video_id}' from Qdrant: {exc}"
+            ) from exc
+
+        return sorted(chunks, key=lambda c: c.chunk_index)

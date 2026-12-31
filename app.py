@@ -11,8 +11,15 @@ import streamlit as st
 from config import Settings, get_settings
 from embeddings import EmbeddingError, EmbeddingModel
 from ingestion import IngestionResult, ingest_video
-from llm import GeneratedAnswer, LLMError, generate_answer
+from llm import (
+    GeneratedAnswer,
+    LLMError,
+    generate_answer,
+    generate_quiz_and_flashcards,
+    generate_summary_and_chapters,
+)
 from retrieval import RetrievalError, retrieve_relevant_chunks
+from storage import REVIEW_INTERVALS_DAYS, RevisionStore
 from transcript import (
     TranscriptExtractionError,
     build_timestamp_url,
@@ -62,6 +69,12 @@ def get_vector_store(
         hnsw_ef_construct=hnsw_ef_construct,
         hnsw_search_ef=hnsw_search_ef,
     )
+
+
+@st.cache_resource(show_spinner=False)
+def get_revision_store(db_path: str) -> RevisionStore:
+    """Cache the SQLite revision store across Streamlit reruns."""
+    return RevisionStore(db_path=db_path)
 
 
 def _timestamp_label_to_seconds(label: str) -> int:
@@ -137,10 +150,6 @@ def _inject_custom_styles() -> None:
             border: 1px solid rgba(128, 128, 128, 0.30);
             background: rgba(128, 128, 128, 0.10);
         }
-        .yt-badge-score {
-            border-color: rgba(46, 160, 67, 0.45);
-            background: rgba(46, 160, 67, 0.14);
-        }
         .yt-badge-time {
             border-color: rgba(56, 139, 253, 0.45);
             background: rgba(56, 139, 253, 0.14);
@@ -161,6 +170,24 @@ def _clear_search_state() -> None:
     st.session_state.generated_answer = None
     st.session_state.llm_warning = None
     st.session_state.search_executed = False
+    st.session_state.chat_history = []
+    st.session_state.quiz_result = None
+    st.session_state.player_start_time = 0
+    st.session_state.player_autoplay = False
+
+
+def _jump_to_timestamp(
+    video_id: str, start_seconds: float, video_title: Optional[str] = None
+) -> None:
+    """Point the embedded video player at start_seconds and rerun."""
+    if video_id and video_id != st.session_state.active_video_id:
+        st.session_state.active_video_id = video_id
+        st.session_state.active_video_url = build_video_url(video_id)
+        if video_title:
+            st.session_state.active_video_title = video_title
+    st.session_state.player_start_time = max(0, int(start_seconds))
+    st.session_state.player_autoplay = True
+    st.rerun()
 
 
 def _init_session_state() -> None:
@@ -174,6 +201,10 @@ def _init_session_state() -> None:
         "generated_answer": None,
         "llm_warning": None,
         "search_executed": False,
+        "chat_history": [],
+        "quiz_result": None,
+        "player_start_time": 0,
+        "player_autoplay": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -194,29 +225,6 @@ def _render_sidebar(
             "Optional session override. Leave empty to use GEMINI_API_KEY "
             "from .env on the backend without displaying it here."
         ),
-    )
-
-    st.sidebar.divider()
-    st.sidebar.subheader("Retrieval Settings")
-    top_k = st.sidebar.slider(
-        "Top-K Chunks",
-        min_value=1,
-        max_value=10,
-        value=max(1, min(10, settings.top_k)),
-        help="Maximum number of transcript chunks to retrieve.",
-    )
-    min_score = st.sidebar.slider(
-        "Min Similarity Score",
-        min_value=0.0,
-        max_value=0.95,
-        value=max(0.0, min(0.95, settings.min_similarity_score)),
-        step=0.05,
-        help="Filter out low-relevance chunks below this cosine similarity threshold.",
-    )
-    search_active_only = st.sidebar.toggle(
-        "Search active video only",
-        value=True,
-        help="Disable to search across all videos stored in Qdrant.",
     )
 
     st.sidebar.divider()
@@ -261,20 +269,42 @@ def _render_sidebar(
                     _clear_search_state()
 
     st.sidebar.divider()
-    st.sidebar.subheader("System Status")
-    target = (
-        settings.qdrant_url
-        if vector_store.mode == "server"
-        else settings.qdrant_path
-    )
-    st.sidebar.caption(
-        f"**Qdrant:** `{vector_store.mode}` mode "
-        f"({'connected' if qdrant_ok else 'error'})\n\n"
-        f"**Location:** `{target}`\n\n"
-        f"**Collection:** `{settings.qdrant_collection}`\n\n"
-        f"**Embeddings:** `{settings.embedding_model}`\n\n"
-        f"**LLM:** `{settings.gemini_model}`"
-    )
+    with st.sidebar.expander("Advanced", expanded=False):
+        top_k = st.slider(
+            "Top-K Chunks",
+            min_value=1,
+            max_value=10,
+            value=max(1, min(10, settings.top_k)),
+            help="Maximum number of transcript chunks to retrieve.",
+        )
+        min_score = st.slider(
+            "Min Similarity Score",
+            min_value=0.0,
+            max_value=0.95,
+            value=max(0.0, min(0.95, settings.min_similarity_score)),
+            step=0.05,
+            help="Filter out low-relevance chunks below this cosine similarity threshold.",
+        )
+        search_active_only = st.toggle(
+            "Search active video only",
+            value=True,
+            help="Disable to search across all videos stored in Qdrant.",
+        )
+        st.divider()
+        target = (
+            settings.qdrant_url
+            if vector_store.mode == "server"
+            else settings.qdrant_path
+        )
+        st.caption(
+            f"**Qdrant:** `{vector_store.mode}` mode "
+            f"({'connected' if qdrant_ok else 'error'})\n\n"
+            f"**Location:** `{target}`\n\n"
+            f"**Collection:** `{settings.qdrant_collection}`\n\n"
+            f"**Embeddings:** `{settings.embedding_model}`\n\n"
+            f"**LLM:** `{settings.gemini_model}`\n\n"
+            f"**SQLite:** `{settings.sqlite_path}`"
+        )
 
     resolved_api_key = api_key_input.strip() or settings.gemini_api_key
     return resolved_api_key, top_k, min_score, search_active_only, indexed_videos
@@ -360,8 +390,15 @@ def _render_video_input_section(
                 f"[Open on YouTube]({st.session_state.active_video_url})"
             )
 
-        with st.expander("Preview Video", expanded=False):
-            st.video(st.session_state.active_video_url)
+        if st.session_state.player_start_time > 0:
+            st.caption(
+                f"Playing from `{format_timestamp(st.session_state.player_start_time)}`"
+            )
+        st.video(
+            st.session_state.active_video_url,
+            start_time=st.session_state.player_start_time,
+            autoplay=st.session_state.player_autoplay,
+        )
 
 
 def _render_question_input_section(
@@ -430,8 +467,13 @@ def _render_question_input_section(
 
         with st.spinner("Searching relevant transcript segments..."):
             try:
+                # Include the previous question in retrieval so follow-ups resolve pronouns.
+                retrieval_query = cleaned_question
+                if st.session_state.chat_history:
+                    prev_q = st.session_state.chat_history[-1][0]
+                    retrieval_query = f"{prev_q} {cleaned_question}"
                 chunks = retrieve_relevant_chunks(
-                    question=cleaned_question,
+                    question=retrieval_query,
                     embedding_model=embedding_model,
                     vector_store=vector_store,
                     top_k=top_k,
@@ -454,8 +496,13 @@ def _render_question_input_section(
                         chunks=st.session_state.retrieved_chunks,
                         api_key=api_key,
                         model=settings.gemini_model,
+                        chat_history=st.session_state.chat_history,
                     )
                     st.session_state.generated_answer = answer_obj
+                    st.session_state.chat_history = (
+                        st.session_state.chat_history
+                        + [(cleaned_question, answer_obj.answer)]
+                    )[-10:]
                 except LLMError as exc:
                     st.session_state.llm_warning = str(exc)
                 except Exception as exc:
@@ -463,21 +510,26 @@ def _render_question_input_section(
                         f"Unexpected error generating answer: {exc}"
                     )
 
+    if st.session_state.chat_history:
+        if st.button("New chat", help="Clear recent follow-up conversation history."):
+            st.session_state.chat_history = []
+            st.rerun()
+
 
 def _render_results_section() -> None:
     st.divider()
-    st.header("3. Results")
+    st.header("4. Transcript Excerpts")
 
     chunks: List[RetrievedChunk] = st.session_state.retrieved_chunks
     if not st.session_state.search_executed:
-        st.caption("Relevant transcript excerpts with clickable timestamps will appear here.")
+        st.caption("Relevant transcript excerpts with jump-to-timestamp buttons will appear here.")
         return
 
     if not chunks:
         st.info(
             "No relevant transcript chunks matched your question above the current "
             "similarity threshold. Try rephrasing your question or lowering "
-            "'Min Similarity Score' in the sidebar."
+            "'Min Similarity Score' under **Advanced** in the sidebar."
         )
         return
 
@@ -495,7 +547,6 @@ def _render_results_section() -> None:
                 <div class="yt-meta-row">
                     <span class="yt-badge">#{rank}</span>
                     <span class="yt-badge yt-badge-time">⏱ {start_fmt} – {end_fmt}</span>
-                    <span class="yt-badge yt-badge-score">Similarity: {chunk.score:.3f}</span>
                     <span class="yt-badge">{safe_title}</span>
                 </div>
                 <div class="yt-excerpt">{safe_text}</div>
@@ -506,22 +557,30 @@ def _render_results_section() -> None:
 
         btn_col, link_col = st.columns([1.4, 3.6])
         with btn_col:
-            st.link_button(
-                f"▶ Watch at {start_fmt}",
-                url=chunk.timestamp_url,
+            if st.button(
+                f"▶ Play at {start_fmt}",
+                key=f"jump_excerpt_{rank}_{chunk.video_id}_{int(chunk.start)}",
                 use_container_width=True,
-            )
+            ):
+                _jump_to_timestamp(chunk.video_id, chunk.start, chunk.video_title)
         with link_col:
             st.caption(
-                f"Start: `{start_fmt}` ({int(chunk.start)}s) · "
-                f"End: `{end_fmt}` ({int(chunk.end)}s) · "
-                f"[Direct link]({chunk.timestamp_url})"
+                f"Start: `{start_fmt}` · End: `{end_fmt}` · "
+                f"[Open on YouTube]({chunk.timestamp_url})"
+            )
+
+    with st.expander("Advanced", expanded=False):
+        st.markdown("**Similarity Scores**")
+        for rank, chunk in enumerate(chunks, start=1):
+            st.caption(
+                f"#{rank} `{format_timestamp(chunk.start)}` — "
+                f"Similarity: `{chunk.score:.3f}` ({chunk.video_title})"
             )
 
 
 def _render_generated_answer_section() -> None:
     st.divider()
-    st.header("4. Generated Answer")
+    st.header("3. Answer")
 
     chunks: List[RetrievedChunk] = st.session_state.retrieved_chunks
     answer_obj: Optional[GeneratedAnswer] = st.session_state.generated_answer
@@ -529,8 +588,8 @@ def _render_generated_answer_section() -> None:
 
     if not st.session_state.search_executed:
         st.caption(
-            "An LLM-generated answer grounded in the retrieved transcript context "
-            "will appear here."
+            "An answer grounded in the transcript will appear here first, "
+            "with matching excerpts directly below."
         )
         return
 
@@ -538,8 +597,7 @@ def _render_generated_answer_section() -> None:
         st.warning(llm_warning)
         if chunks:
             st.caption(
-                "You can still review the retrieved transcript excerpts and click any "
-                "**Watch at Timestamp** button above."
+                "You can still review the transcript excerpts below and jump to any timestamp."
             )
         return
 
@@ -555,11 +613,8 @@ def _render_generated_answer_section() -> None:
     with st.container(border=True):
         st.markdown(linked_answer)
 
-    st.caption(f"Generated using `{answer_obj.model}` from retrieved transcript context.")
-
-    # Provide direct clickable timestamp links to the source segments used.
     if answer_obj.sources:
-        st.markdown("**Referenced Video Segments**")
+        st.markdown("**Jump to Referenced Segments**")
         max_cols = min(len(answer_obj.sources), 4)
         cols = st.columns(max_cols)
         for idx, chunk in enumerate(answer_obj.sources):
@@ -567,11 +622,320 @@ def _render_generated_answer_section() -> None:
             start_fmt = format_timestamp(chunk.start)
             end_fmt = format_timestamp(chunk.end)
             with col:
-                st.link_button(
+                if st.button(
                     f"▶ {start_fmt} – {end_fmt}",
-                    url=chunk.timestamp_url,
+                    key=f"jump_src_{idx}_{chunk.video_id}_{int(chunk.start)}",
                     use_container_width=True,
+                ):
+                    _jump_to_timestamp(chunk.video_id, chunk.start, chunk.video_title)
+
+
+    if len(st.session_state.chat_history) > 1:
+        with st.expander("Recent conversation", expanded=False):
+            for turn_q, turn_a in st.session_state.chat_history[:-1]:
+                st.markdown(f"**Q:** {turn_q}")
+                st.markdown(turn_a)
+                st.divider()
+
+
+def _render_summary_tab(
+    settings: Settings,
+    vector_store: QdrantVectorStore,
+    revision_store: RevisionStore,
+    api_key: str,
+    video_id: str,
+    video_title: str,
+) -> None:
+    saved = revision_store.get_summary(video_id)
+    btn_label = "Regenerate Summary & Chapters" if saved else "Generate Summary & Chapters"
+    if st.button(btn_label, key=f"gen_summary_{video_id}"):
+        with st.spinner("Summarizing the full video transcript..."):
+            try:
+                chunks = vector_store.get_video_chunks(video_id)
+                result = generate_summary_and_chapters(
+                    chunks=chunks, api_key=api_key, model=settings.gemini_model
                 )
+                revision_store.save_summary(
+                    video_id=video_id,
+                    video_title=video_title,
+                    summary=str(result["summary"]),
+                    chapters=result["chapters"],  # type: ignore[arg-type]
+                )
+                saved = revision_store.get_summary(video_id)
+            except (LLMError, VectorStoreError) as exc:
+                st.error(str(exc))
+
+    if not saved:
+        st.caption("Click **Generate Summary & Chapters** to summarize this video.")
+        return
+
+    st.markdown(saved["summary"])
+    chapters = saved["chapters"]
+    if chapters:
+        st.markdown("**Chapters**")
+        for idx, ch in enumerate(chapters):
+            start_s = int(ch["start_seconds"])
+            ts_label = format_timestamp(start_s)
+            btn_col, txt_col = st.columns([1, 5])
+            if btn_col.button(f"▶ {ts_label}", key=f"jump_ch_{video_id}_{idx}"):
+                _jump_to_timestamp(video_id, start_s, video_title)
+            txt_col.markdown(f"**{ch['title']}** — {ch['summary']}")
+    st.caption(f"Saved {saved['updated_at']}")
+
+
+def _render_quiz_tab(
+    settings: Settings,
+    vector_store: QdrantVectorStore,
+    revision_store: RevisionStore,
+    api_key: str,
+    video_id: str,
+    video_title: str,
+) -> None:
+    col1, col2, col3 = st.columns([1, 1, 2])
+    num_q = col1.number_input("Questions", min_value=2, max_value=10, value=5, key="num_q")
+    num_f = col2.number_input("Flashcards", min_value=2, max_value=10, value=5, key="num_f")
+    with col3:
+        st.write("")
+        if st.button("Generate Quiz & Flashcards", key=f"gen_quiz_{video_id}"):
+            with st.spinner("Creating quiz questions and flashcards..."):
+                try:
+                    chunks = vector_store.get_video_chunks(video_id)
+                    quiz_data = generate_quiz_and_flashcards(
+                        chunks=chunks,
+                        api_key=api_key,
+                        model=settings.gemini_model,
+                        num_questions=int(num_q),
+                        num_flashcards=int(num_f),
+                    )
+                    revision_store.save_quiz(
+                        video_id=video_id,
+                        video_title=video_title,
+                        questions=quiz_data["questions"],
+                        flashcards=quiz_data["flashcards"],
+                    )
+                    st.session_state.quiz_result = None
+                except (LLMError, VectorStoreError) as exc:
+                    st.error(str(exc))
+
+    quiz = revision_store.get_latest_quiz(video_id)
+    scores = revision_store.list_scores(video_id)
+    if scores:
+        latest = scores[0]
+        st.caption(
+            f"Latest score: **{latest['score']}/{latest['total']}** "
+            f"({len(scores)} attempt(s) saved)"
+        )
+
+    if not quiz:
+        st.caption("Click **Generate Quiz & Flashcards** to create a study set.")
+        return
+
+    quiz_id = int(quiz["id"])
+    questions = quiz["questions"]
+    if questions:
+        st.subheader("Quiz")
+        with st.form(f"quiz_form_{quiz_id}"):
+            answers: List[Optional[int]] = []
+            for idx, q in enumerate(questions):
+                opts = q["options"]
+                choice = st.radio(
+                    f"{idx + 1}. {q['question']}",
+                    options=list(range(len(opts))),
+                    format_func=lambda i, o=opts: o[i],
+                    index=None,
+                    key=f"q_{quiz_id}_{idx}",
+                )
+                answers.append(choice)
+            submitted = st.form_submit_button("Check Answers", type="primary")
+
+        if submitted:
+            correct_count = 0
+            details: List[Dict[str, object]] = []
+            for idx, (q, choice) in enumerate(zip(questions, answers)):
+                expected = int(q["answer_index"])
+                is_correct = choice == expected
+                if is_correct:
+                    correct_count += 1
+                else:
+                    revision_store.record_wrong_answer(
+                        video_id=video_id,
+                        video_title=video_title,
+                        item_key=f"quiz:{quiz_id}:{idx}",
+                        kind="quiz",
+                        question=str(q["question"]),
+                        answer=str(q["options"][expected]),
+                        explanation=str(q.get("explanation", "")),
+                        timestamp_seconds=int(q.get("timestamp_seconds", 0)),
+                    )
+                details.append(
+                    {
+                        "correct": is_correct,
+                        "expected": str(q["options"][expected]),
+                        "explanation": str(q.get("explanation", "")),
+                        "timestamp_seconds": int(q.get("timestamp_seconds", 0)),
+                    }
+                )
+            revision_store.save_score(quiz_id, video_id, correct_count, len(questions))
+            st.session_state.quiz_result = {
+                "quiz_id": quiz_id,
+                "score": correct_count,
+                "total": len(questions),
+                "details": details,
+            }
+
+        res = st.session_state.quiz_result
+        if res and res["quiz_id"] == quiz_id:
+            st.success(f"Score: {res['score']}/{res['total']} (saved)")
+            for idx, d in enumerate(res["details"]):
+                ts_s = int(d["timestamp_seconds"])
+                ts_label = format_timestamp(ts_s)
+                txt_col, btn_col = st.columns([5, 1])
+                if d["correct"]:
+                    txt_col.markdown(f"✅ **Q{idx + 1}** correct — {d['explanation']}")
+                else:
+                    txt_col.markdown(
+                        f"❌ **Q{idx + 1}** answer: **{d['expected']}** "
+                        f"— {d['explanation']} *(added to Revise again for tomorrow)*"
+                    )
+                if btn_col.button(f"▶ {ts_label}", key=f"jump_q_{quiz_id}_{idx}"):
+                    _jump_to_timestamp(video_id, ts_s, video_title)
+
+    flashcards = quiz["flashcards"]
+    if flashcards:
+        st.subheader("Flashcards")
+        for idx, card in enumerate(flashcards):
+            ts_s = int(card.get("timestamp_seconds", 0))
+            ts_label = format_timestamp(ts_s)
+            with st.expander(f"Card {idx + 1}: {card['front']}", expanded=False):
+                st.markdown(card["back"])
+                c_jump, c_ok, c_miss = st.columns(3)
+                if c_jump.button(f"▶ Play at {ts_label}", key=f"jump_fc_{quiz_id}_{idx}"):
+                    _jump_to_timestamp(video_id, ts_s, video_title)
+                if c_ok.button("Got it", key=f"fc_ok_{quiz_id}_{idx}"):
+                    st.toast("Marked as known.")
+                if c_miss.button("Need review", key=f"fc_miss_{quiz_id}_{idx}"):
+                    due = revision_store.record_wrong_answer(
+                        video_id=video_id,
+                        video_title=video_title,
+                        item_key=f"flashcard:{quiz_id}:{idx}",
+                        kind="flashcard",
+                        question=str(card["front"]),
+                        answer=str(card["back"]),
+                        explanation="",
+                        timestamp_seconds=ts_s,
+                    )
+                    st.toast(f"Added to Revise again (due {due}).")
+
+
+def _render_revise_tab(revision_store: RevisionStore, active_video_id: Optional[str]) -> None:
+    only_active = st.toggle(
+        "Active video only",
+        value=False,
+        key="revise_active_only",
+        disabled=active_video_id is None,
+    )
+    filter_vid = active_video_id if only_active else None
+    due_items = revision_store.list_due_items(video_id=filter_vid)
+    all_items = revision_store.list_all_revise_items(video_id=filter_vid)
+
+    if not due_items:
+        st.info("Nothing due for revision today.")
+    else:
+        for item in due_items:
+            item_id = int(item["id"])
+            step = int(item["step"])
+            stage_days = REVIEW_INTERVALS_DAYS[min(step, len(REVIEW_INTERVALS_DAYS) - 1)]
+            ts_s = int(item["timestamp_seconds"])
+            with st.container(border=True):
+                st.caption(
+                    f"{item['kind'].title()} · {item['video_title']} · "
+                    f"{stage_days}-day review"
+                )
+                st.markdown(f"**{item['question']}**")
+                with st.expander("Show answer", expanded=False):
+                    st.markdown(str(item["answer"]))
+                    if item["explanation"]:
+                        st.caption(str(item["explanation"]))
+                c_jump, c_yes, c_no = st.columns(3)
+                if c_jump.button(
+                    f"▶ {format_timestamp(ts_s)}", key=f"jump_rev_{item_id}"
+                ):
+                    _jump_to_timestamp(
+                        str(item["video_id"]), ts_s, str(item["video_title"])
+                    )
+                if c_yes.button("Got it", key=f"rev_ok_{item_id}"):
+                    next_due = revision_store.review_item(item_id, correct=True)
+                    st.toast(
+                        f"Scheduled for {next_due}." if next_due else "Mastered and removed!"
+                    )
+                    st.rerun()
+                if c_no.button("Missed it", key=f"rev_no_{item_id}"):
+                    next_due = revision_store.review_item(item_id, correct=False)
+                    st.toast(f"Reset to come back on {next_due}.")
+                    st.rerun()
+
+    upcoming = [i for i in all_items if i["id"] not in {d["id"] for d in due_items}]
+    if upcoming:
+        with st.expander(f"Upcoming ({len(upcoming)})", expanded=False):
+            for item in upcoming:
+                st.caption(
+                    f"Due `{item['due_date']}` — {item['video_title']}: {item['question']}"
+                )
+
+
+def _render_notes_tab(revision_store: RevisionStore, video_id: str) -> None:
+    note_key = f"notes_{video_id}"
+    content = st.text_area(
+        "Personal notes for this video",
+        value=revision_store.get_note(video_id),
+        height=180,
+        key=note_key,
+        placeholder="Write key takeaways or questions to revisit...",
+    )
+    if st.button("Save Notes", key=f"save_notes_{video_id}", type="primary"):
+        revision_store.save_note(video_id, content)
+        st.success("Notes saved.")
+
+
+def _render_revision_section(
+    settings: Settings,
+    vector_store: QdrantVectorStore,
+    revision_store: RevisionStore,
+    api_key: str,
+) -> None:
+    st.divider()
+    st.header("5. Study & Revision")
+
+    video_id = st.session_state.active_video_id
+    video_title = st.session_state.active_video_title or "Active Video"
+    tab_summary, tab_quiz, tab_revise, tab_notes = st.tabs(
+        ["Summary & Chapters", "Quiz & Flashcards", "Revise again", "Notes"]
+    )
+
+    with tab_summary:
+        if video_id:
+            _render_summary_tab(
+                settings, vector_store, revision_store, api_key, video_id, video_title
+            )
+        else:
+            st.info("Process or select a video to generate its summary and chapters.")
+
+    with tab_quiz:
+        if video_id:
+            _render_quiz_tab(
+                settings, vector_store, revision_store, api_key, video_id, video_title
+            )
+        else:
+            st.info("Process or select a video to generate a quiz and flashcards.")
+
+    with tab_revise:
+        _render_revise_tab(revision_store, video_id)
+
+    with tab_notes:
+        if video_id:
+            _render_notes_tab(revision_store, video_id)
+        else:
+            st.info("Process or select a video to save notes for it.")
 
 
 def main() -> None:
@@ -596,6 +960,7 @@ def main() -> None:
         hnsw_ef_construct=settings.hnsw_ef_construct,
         hnsw_search_ef=settings.hnsw_search_ef,
     )
+    revision_store = get_revision_store(settings.sqlite_path)
 
     api_key, top_k, min_score, search_active_only, indexed_videos = _render_sidebar(
         settings, vector_store
@@ -618,8 +983,9 @@ def main() -> None:
         search_active_only=search_active_only,
         indexed_videos=indexed_videos,
     )
-    _render_results_section()
     _render_generated_answer_section()
+    _render_results_section()
+    _render_revision_section(settings, vector_store, revision_store, api_key)
 
 
 if __name__ == "__main__":

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 import unittest
+from datetime import date, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +17,16 @@ import app
 from chunking import chunk_transcript
 from config import Settings, _get_float, _get_int, get_settings
 from embeddings import EmbeddingModel
-from llm import LLMError, NOT_FOUND_MESSAGE, generate_answer
+from ingestion import ingest_video
+from llm import (
+    LLMError,
+    NOT_FOUND_MESSAGE,
+    generate_answer,
+    generate_quiz_and_flashcards,
+    generate_summary_and_chapters,
+    parse_quiz_payload,
+)
+from storage import RevisionStore, compute_next_review
 from transcript import (
     TranscriptExtractionError,
     TranscriptSegment,
@@ -280,6 +293,286 @@ class GeminiLLMTest(unittest.TestCase):
         with patch("llm.genai.Client", return_value=mock_client):
             with self.assertRaisesRegex(LLMError, "rate limit or quota"):
                 generate_answer("What?", [self._chunk()], api_key="test-key")
+
+    def test_follow_up_includes_chat_history(self) -> None:
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = SimpleNamespace(
+            text="Follow-up answer [00:10]."
+        )
+        with patch("llm.genai.Client", return_value=mock_client):
+            generate_answer(
+                "Why?",
+                [self._chunk()],
+                api_key="test-key",
+                chat_history=[("What happened?", "Something happened.")],
+            )
+        sent = mock_client.models.generate_content.call_args.kwargs["contents"]
+        self.assertIn("Recent Conversation:", sent)
+        self.assertIn("User: What happened?", sent)
+        self.assertIn("Assistant: Something happened.", sent)
+
+    def test_long_summary_runs_in_parts_and_merges(self) -> None:
+        chunks = [
+            RetrievedChunk(
+                score=1.0,
+                video_id="dQw4w9WgXcQ",
+                video_title="Long",
+                text="word " * 40,
+                start=float(i * 60),
+                end=float(i * 60 + 50),
+                chunk_index=i,
+                timestamp_url=f"https://www.youtube.com/watch?v=dQw4w9WgXcQ&t={i * 60}s",
+            )
+            for i in range(4)
+        ]
+        replies = [
+            json.dumps({"summary": "Part 1", "chapters": [{"title": "Intro", "start_seconds": 0, "summary": "Start"}]}),
+            json.dumps({"summary": "Part 2", "chapters": [{"title": "Deep", "start_seconds": 120, "summary": "More"}]}),
+            json.dumps({"summary": "Combined overview", "chapters": [
+                {"title": "Intro", "start_seconds": 0, "summary": "Start"},
+                {"title": "Deep", "start_seconds": 120, "summary": "More"},
+            ]}),
+        ]
+        with patch("llm._call_gemini", side_effect=replies) as fake_call:
+            res = generate_summary_and_chapters(
+                chunks, api_key="test-key", max_part_chars=450
+            )
+        self.assertEqual(fake_call.call_count, 3)
+        self.assertEqual(res["summary"], "Combined overview")
+        self.assertEqual([c["start_seconds"] for c in res["chapters"]], [0, 120])
+
+    def test_parse_quiz_payload_handles_fences(self) -> None:
+        raw = """```json
+        {
+          "questions": [
+            {"question": "Q1?", "options": ["a", "b"], "answer_index": 1, "explanation": "Because", "timestamp_seconds": 42}
+          ],
+          "flashcards": [
+            {"front": "Term", "back": "Def", "timestamp_seconds": 90}
+          ]
+        }
+        ```"""
+        parsed = parse_quiz_payload(raw)
+        self.assertEqual(len(parsed["questions"]), 1)
+        self.assertEqual(parsed["questions"][0]["timestamp_seconds"], 42)
+        self.assertEqual(parsed["flashcards"][0]["timestamp_seconds"], 90)
+
+    def test_empty_response_and_server_error(self) -> None:
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = SimpleNamespace(text="")
+        with patch("llm.genai.Client", return_value=mock_client):
+            res = generate_answer("What?", [self._chunk()], api_key="test-key")
+        self.assertEqual(res.answer, NOT_FOUND_MESSAGE)
+
+        mock_client.models.generate_content.side_effect = genai_errors.APIError(
+            500, {"error": {"message": "INTERNAL"}}
+        )
+        with patch("llm.genai.Client", return_value=mock_client):
+            with self.assertRaisesRegex(LLMError, "Gemini API returned an error"):
+                generate_answer("What?", [self._chunk()], api_key="test-key")
+
+    def test_parse_quiz_skips_malformed_and_rejects_empty(self) -> None:
+        raw = json.dumps(
+            {
+                "questions": [
+                    {"question": "Bad opts", "options": ["only one"], "answer_index": 0},
+                    {"question": "Bad idx", "options": ["a", "b"], "answer_index": 5},
+                    {
+                        "question": "Valid?",
+                        "options": ["a", "b", "c", "d"],
+                        "answer_index": 2,
+                        "explanation": "Right",
+                        "timestamp_seconds": "12.9",
+                    },
+                ],
+                "flashcards": [
+                    {"front": "Missing back", "back": ""},
+                    {"front": "F1", "back": "B1", "timestamp_seconds": -5},
+                ],
+            }
+        )
+        parsed = parse_quiz_payload(raw)
+        self.assertEqual([q["question"] for q in parsed["questions"]], ["Valid?"])
+        self.assertEqual(parsed["questions"][0]["timestamp_seconds"], 12)
+        self.assertEqual(len(parsed["flashcards"]), 1)
+        self.assertEqual(parsed["flashcards"][0]["timestamp_seconds"], 0)
+
+        with self.assertRaises(LLMError):
+            parse_quiz_payload("not json")
+        with self.assertRaises(LLMError):
+            parse_quiz_payload(json.dumps({"questions": [], "flashcards": []}))
+
+    def test_generate_quiz_and_flashcards_uses_fake_gemini_response(self) -> None:
+        fake_json = json.dumps(
+            {
+                "questions": [
+                    {
+                        "question": "What?",
+                        "options": ["a", "b", "c", "d"],
+                        "answer_index": 0,
+                        "explanation": "From video",
+                        "timestamp_seconds": 10,
+                    }
+                ],
+                "flashcards": [{"front": "Key", "back": "Value", "timestamp_seconds": 10}],
+            }
+        )
+        with patch("llm._call_gemini", return_value=fake_json) as fake_call:
+            out = generate_quiz_and_flashcards([self._chunk()], api_key="test-key")
+        self.assertTrue(fake_call.call_args.kwargs["json_mode"])
+        self.assertEqual(len(out["questions"]), 1)
+        self.assertEqual(len(out["flashcards"]), 1)
+
+
+class IngestionTest(unittest.TestCase):
+    def test_ingest_video_indexes_and_replaces_stale_chunks(self) -> None:
+        store = QdrantVectorStore(collection_name="test_ing", mode="local", path=":memory:")
+        fake_embedder = MagicMock(spec=EmbeddingModel)
+        fake_embedder.embed_texts.side_effect = lambda texts: [[1.0, 0.0]] * len(texts)
+
+        v1 = VideoTranscript(
+            "aaaaaaaaaaa",
+            "Demo Video",
+            "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+            [TranscriptSegment("old transcript content.", 0.0, 5.0)],
+            language="en",
+            is_generated=False,
+        )
+        progress: list[float] = []
+        with patch("ingestion.fetch_transcript", return_value=v1):
+            res = ingest_video(
+                "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                fake_embedder,
+                store,
+                chunk_size_words=20,
+                chunk_overlap_words=0,
+                progress_callback=lambda _msg, frac: progress.append(frac),
+            )
+        self.assertEqual(res.video_id, "aaaaaaaaaaa")
+        self.assertEqual(res.chunk_count, 1)
+        self.assertEqual(progress[-1], 1.0)
+        self.assertEqual([c.text for c in store.get_video_chunks("aaaaaaaaaaa")], ["old transcript content."])
+
+        v2 = VideoTranscript(
+            "aaaaaaaaaaa",
+            "Demo Video",
+            "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+            [TranscriptSegment("new transcript content.", 0.0, 5.0)],
+            language="en",
+            is_generated=False,
+        )
+        with patch("ingestion.fetch_transcript", return_value=v2):
+            ingest_video("aaaaaaaaaaa", fake_embedder, store, chunk_size_words=20, chunk_overlap_words=0)
+        self.assertEqual([c.text for c in store.get_video_chunks("aaaaaaaaaaa")], ["new transcript content."])
+
+    def test_ingest_failure_keeps_previous_chunks(self) -> None:
+        store = QdrantVectorStore(collection_name="test_safe", mode="local", path=":memory:")
+        fake_embedder = MagicMock(spec=EmbeddingModel)
+        fake_embedder.embed_texts.side_effect = lambda texts: [[1.0, 0.0]] * len(texts)
+
+        v1 = VideoTranscript(
+            "aaaaaaaaaaa",
+            "Demo Video",
+            "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+            [TranscriptSegment("original safe content.", 0.0, 5.0)],
+        )
+        with patch("ingestion.fetch_transcript", return_value=v1):
+            ingest_video("aaaaaaaaaaa", fake_embedder, store, chunk_size_words=20, chunk_overlap_words=0)
+
+        v2 = VideoTranscript(
+            "aaaaaaaaaaa",
+            "Demo Video",
+            "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+            [TranscriptSegment("broken replacement.", 0.0, 5.0)],
+        )
+        with (
+            patch("ingestion.fetch_transcript", return_value=v2),
+            patch.object(store, "upsert_chunks", side_effect=RuntimeError("boom")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                ingest_video("aaaaaaaaaaa", fake_embedder, store, chunk_size_words=20, chunk_overlap_words=0)
+
+        self.assertEqual([c.text for c in store.get_video_chunks("aaaaaaaaaaa")], ["original safe content."])
+
+
+class RevisionStoreTest(unittest.TestCase):
+    def test_spaced_repetition_schedule_1_3_7(self) -> None:
+        day0 = date(2026, 12, 31)
+        self.assertEqual(compute_next_review(0, False, day0), (0, (day0 + timedelta(days=1)).isoformat()))
+        self.assertEqual(compute_next_review(0, True, day0), (1, (day0 + timedelta(days=3)).isoformat()))
+        self.assertEqual(compute_next_review(1, True, day0), (2, (day0 + timedelta(days=7)).isoformat()))
+        self.assertIsNone(compute_next_review(2, True, day0))
+
+    def test_sqlite_persists_across_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "rev.db")
+            day0 = date(2026, 12, 31)
+
+            store = RevisionStore(db_path)
+            store.save_summary("aaaaaaaaaaa", "Vid", "Overview", [{"title": "Intro", "start_seconds": 0, "summary": "Hi"}])
+            quiz_id = store.save_quiz("aaaaaaaaaaa", "Vid", [{"question": "Q?"}], [{"front": "F", "back": "B"}])
+            store.save_score(quiz_id, "aaaaaaaaaaa", 3, 5)
+            store.save_note("aaaaaaaaaaa", "Remember this!")
+            store.record_wrong_answer(
+                "aaaaaaaaaaa", "Vid", "quiz:1:0", "quiz", "Q?", "A", "Exp", 15, today=day0
+            )
+
+            reopened = RevisionStore(db_path)
+            self.assertEqual(reopened.get_summary("aaaaaaaaaaa")["summary"], "Overview")
+            self.assertEqual(reopened.get_latest_quiz("aaaaaaaaaaa")["id"], quiz_id)
+            self.assertEqual(reopened.list_scores("aaaaaaaaaaa")[0]["score"], 3)
+            self.assertEqual(reopened.get_note("aaaaaaaaaaa"), "Remember this!")
+            self.assertEqual(reopened.list_due_items(today=day0), [])
+            due = reopened.list_due_items(today=day0 + timedelta(days=1))
+            self.assertEqual(len(due), 1)
+            next_due = reopened.review_item(int(due[0]["id"]), correct=True, today=day0 + timedelta(days=1))
+            self.assertEqual(next_due, (day0 + timedelta(days=4)).isoformat())
+
+    def test_vector_store_get_video_chunks_ordered(self) -> None:
+        store = QdrantVectorStore(collection_name="test_order", mode="local", path=":memory:")
+        transcript = VideoTranscript(
+            "ccccccccccc",
+            "Order Test",
+            "https://www.youtube.com/watch?v=ccccccccccc",
+            [
+                TranscriptSegment("first sentence.", 0.0, 5.0),
+                TranscriptSegment("second sentence.", 5.0, 5.0),
+            ],
+        )
+        chunks = chunk_transcript(transcript, chunk_size_words=2, chunk_overlap_words=0)
+        store.upsert_chunks(chunks, [[1.0, 0.0]] * len(chunks))
+        loaded = store.get_video_chunks("ccccccccccc")
+        self.assertEqual([c.chunk_index for c in loaded], list(range(len(chunks))))
+
+    def test_review_progression_reset_mastery_and_dedup(self) -> None:
+        store = RevisionStore(":memory:")
+        day0 = date(2026, 12, 31)
+        due1 = store.record_wrong_answer(
+            "aaaaaaaaaaa", "Vid", "quiz:1:0", "quiz", "Q?", "A", "Exp", 10, today=day0
+        )
+        # Re-recording the same item key updates instead of creating a duplicate row.
+        store.record_wrong_answer(
+            "aaaaaaaaaaa", "Vid", "quiz:1:0", "quiz", "Q?", "A2", "Exp2", 12, today=day0
+        )
+        items = store.list_all_revise_items("aaaaaaaaaaa")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(due1, (day0 + timedelta(days=1)).isoformat())
+        item_id = int(items[0]["id"])
+
+        # Step 0 -> 1 (3 days), then miss -> reset to step 0 (1 day).
+        day1 = day0 + timedelta(days=1)
+        self.assertEqual(store.review_item(item_id, True, today=day1), (day1 + timedelta(days=3)).isoformat())
+        day4 = day1 + timedelta(days=3)
+        self.assertEqual(store.review_item(item_id, False, today=day4), (day4 + timedelta(days=1)).isoformat())
+
+        # Advance 1 -> 3 -> 7 -> mastered (removed).
+        day5 = day4 + timedelta(days=1)
+        self.assertEqual(store.review_item(item_id, True, today=day5), (day5 + timedelta(days=3)).isoformat())
+        day8 = day5 + timedelta(days=3)
+        self.assertEqual(store.review_item(item_id, True, today=day8), (day8 + timedelta(days=7)).isoformat())
+        day15 = day8 + timedelta(days=7)
+        self.assertIsNone(store.review_item(item_id, True, today=day15))
+        self.assertEqual(store.list_all_revise_items("aaaaaaaaaaa"), [])
 
 
 if __name__ == "__main__":
