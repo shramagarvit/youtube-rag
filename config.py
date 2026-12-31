@@ -62,7 +62,7 @@ class Settings:
     gemini_model: str = "gemini-2.5-flash"
 
     # Sentence Transformers embedding model configuration
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_model: str = "intfloat/multilingual-e5-small"
 
     # Qdrant configuration
     # Supported modes: "auto" (server if QDRANT_URL is set, else local disk), "server", "local"
@@ -70,7 +70,7 @@ class Settings:
     qdrant_url: str = ""
     qdrant_api_key: str = ""
     qdrant_path: str = str((BASE_DIR / "qdrant_data").resolve())
-    qdrant_collection: str = "youtube_transcripts"
+    qdrant_collection: str = "youtube_transcripts_v2"
     qdrant_timeout: float = 10.0
 
     # HNSW index parameters
@@ -87,7 +87,7 @@ class Settings:
 
     # Retrieval configuration
     top_k: int = 5
-    min_similarity_score: float = 0.20
+    min_similarity_score: float = 0.75
 
 
 def get_settings() -> Settings:
@@ -95,14 +95,12 @@ def get_settings() -> Settings:
     return Settings(
         gemini_api_key=_get_str("GEMINI_API_KEY"),
         gemini_model=_get_str("GEMINI_MODEL", "gemini-2.5-flash"),
-        embedding_model=_get_str(
-            "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
-        ),
+        embedding_model=_get_str("EMBEDDING_MODEL", "intfloat/multilingual-e5-small"),
         qdrant_mode=_get_str("QDRANT_MODE", "auto"),
         qdrant_url=_get_str("QDRANT_URL"),
         qdrant_api_key=_get_str("QDRANT_API_KEY"),
         qdrant_path=_resolve_qdrant_path(_get_str("QDRANT_PATH", "qdrant_data")),
-        qdrant_collection=_get_str("QDRANT_COLLECTION", "youtube_transcripts"),
+        qdrant_collection=_get_str("QDRANT_COLLECTION", "youtube_transcripts_v2"),
         qdrant_timeout=_get_float("QDRANT_TIMEOUT", 10.0),
         hnsw_m=_get_int("QDRANT_HNSW_M", 16),
         hnsw_ef_construct=_get_int("QDRANT_HNSW_EF_CONSTRUCT", 100),
@@ -111,5 +109,5 @@ def get_settings() -> Settings:
         chunk_size_words=_get_int("CHUNK_SIZE_WORDS", 180),
         chunk_overlap_words=_get_int("CHUNK_OVERLAP_WORDS", 40),
         top_k=_get_int("TOP_K", 5),
-        min_similarity_score=_get_float("MIN_SIMILARITY_SCORE", 0.20),
+        min_similarity_score=_get_float("MIN_SIMILARITY_SCORE", 0.75),
     )

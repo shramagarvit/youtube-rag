@@ -11,7 +11,8 @@ from google.genai import errors as genai_errors
 
 import app
 from chunking import chunk_transcript
-from config import _get_float, _get_int
+from config import Settings, _get_float, _get_int, get_settings
+from embeddings import EmbeddingModel
 from llm import LLMError, NOT_FOUND_MESSAGE, generate_answer
 from transcript import (
     TranscriptExtractionError,
@@ -113,6 +114,70 @@ class ConfigParsingTest(unittest.TestCase):
                 _get_int("TOP_K", 5)
             with self.assertRaises(ValueError):
                 _get_float("MIN_SIMILARITY_SCORE", 0.2)
+
+    def test_phase1_defaults(self) -> None:
+        defaults = Settings()
+        self.assertEqual(defaults.embedding_model, "intfloat/multilingual-e5-small")
+        self.assertEqual(defaults.qdrant_collection, "youtube_transcripts_v2")
+        self.assertEqual(defaults.min_similarity_score, 0.75)
+        with patch.dict(
+            os.environ,
+            {
+                "EMBEDDING_MODEL": "",
+                "QDRANT_COLLECTION": "",
+                "MIN_SIMILARITY_SCORE": "",
+            },
+        ):
+            loaded = get_settings()
+            self.assertEqual(loaded.embedding_model, "intfloat/multilingual-e5-small")
+            self.assertEqual(loaded.qdrant_collection, "youtube_transcripts_v2")
+            self.assertEqual(loaded.min_similarity_score, 0.75)
+
+
+class EmbeddingPrefixTest(unittest.TestCase):
+    def test_e5_prefixes_passage_and_query_separately(self) -> None:
+        class FakeVectorArray:
+            def astype(self, _dtype: str) -> "FakeVectorArray":
+                return self
+
+            def tolist(self) -> list[list[float]]:
+                return [[0.5, 0.5]]
+
+        seen_inputs: list[list[str]] = []
+        fake_model = MagicMock()
+
+        def fake_encode(texts, **_kwargs):
+            seen_inputs.append(list(texts))
+            return FakeVectorArray()
+
+        fake_model.encode.side_effect = fake_encode
+
+        embedder = EmbeddingModel("intfloat/multilingual-e5-small")
+        embedder._model = fake_model
+        embedder.embed_texts(["hello world"])
+        embedder.embed_query("what is this?")
+
+        self.assertEqual(seen_inputs[0], ["passage: hello world"])
+        self.assertEqual(seen_inputs[1], ["query: what is this?"])
+
+    def test_non_e5_model_has_no_prefix(self) -> None:
+        class FakeVectorArray:
+            def astype(self, _dtype: str) -> "FakeVectorArray":
+                return self
+
+            def tolist(self) -> list[list[float]]:
+                return [[0.5, 0.5]]
+
+        fake_model = MagicMock()
+        fake_model.encode.return_value = FakeVectorArray()
+
+        embedder = EmbeddingModel("sentence-transformers/all-MiniLM-L6-v2")
+        embedder._model = fake_model
+        embedder.embed_texts(["hello world"])
+        embedder.embed_query("what is this?")
+
+        self.assertEqual(fake_model.encode.call_args_list[0].args[0], ["hello world"])
+        self.assertEqual(fake_model.encode.call_args_list[1].args[0], ["what is this?"])
 
 
 class LinkifyTest(unittest.TestCase):

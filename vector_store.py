@@ -70,7 +70,7 @@ class QdrantVectorStore:
 
     def __init__(
         self,
-        collection_name: str = "youtube_transcripts",
+        collection_name: str = "youtube_transcripts_v2",
         mode: str = "auto",
         url: str = "",
         api_key: str = "",

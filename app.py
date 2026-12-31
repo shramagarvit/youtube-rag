@@ -188,10 +188,11 @@ def _render_sidebar(
     api_key_input = st.sidebar.text_input(
         "Gemini API Key",
         type="password",
-        value=settings.gemini_api_key,
+        value="",
+        placeholder="Leave blank to use .env key",
         help=(
-            "Loaded automatically from GEMINI_API_KEY in .env when set. "
-            "You can also paste a key here for the current session only."
+            "Optional session override. Leave empty to use GEMINI_API_KEY "
+            "from .env on the backend without displaying it here."
         ),
     )
 
@@ -207,8 +208,8 @@ def _render_sidebar(
     min_score = st.sidebar.slider(
         "Min Similarity Score",
         min_value=0.0,
-        max_value=0.9,
-        value=max(0.0, min(0.9, settings.min_similarity_score)),
+        max_value=0.95,
+        value=max(0.0, min(0.95, settings.min_similarity_score)),
         step=0.05,
         help="Filter out low-relevance chunks below this cosine similarity threshold.",
     )
@@ -275,7 +276,8 @@ def _render_sidebar(
         f"**LLM:** `{settings.gemini_model}`"
     )
 
-    return api_key_input.strip(), top_k, min_score, search_active_only, indexed_videos
+    resolved_api_key = api_key_input.strip() or settings.gemini_api_key
+    return resolved_api_key, top_k, min_score, search_active_only, indexed_videos
 
 
 def _render_video_input_section(
